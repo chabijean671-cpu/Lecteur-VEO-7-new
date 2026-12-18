@@ -1,0 +1,195 @@
+name: Compiler Lecteur VEO 7
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Préparer le projet
+        run: |
+          set -e
+          ZIP="(aucun : projet à la racine)"
+          if [ -f settings.gradle.kts ]; then
+            SRC="$PWD"
+          else
+            BEST=""
+            BEST_T=0
+            for Z in ./*.zip; do
+              [ -e "$Z" ] || continue
+              T=$(git log -1 --format=%ct -- "$Z")
+              T=${T:-0}
+              echo "Zip trouvé : $Z (envoyé le $(date -u -d "@$T" '+%d/%m/%Y à %H:%M') UTC)"
+              if [ "$T" -ge "$BEST_T" ]; then
+                BEST="$Z"
+                BEST_T="$T"
+              fi
+            done
+            if [ -z "$BEST" ]; then
+              echo "::error::Aucun fichier zip trouvé. Envoyez lecteur-veo7-projet.zip à la racine du dépôt."
+              exit 1
+            fi
+            ZIP="$BEST"
+            mkdir -p projet
+            unzip -q -o "$ZIP" -d projet
+            SETTINGS=$(find projet -name settings.gradle.kts | head -n 1)
+            if [ -z "$SETTINGS" ]; then
+              echo "::error::settings.gradle.kts est introuvable dans le zip."
+              exit 1
+            fi
+            SRC="$PWD/$(dirname "$SETTINGS")"
+          fi
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+          echo "Zip utilisé : $ZIP"
+          {
+            echo "### Projet utilisé"
+            echo "Zip : $ZIP"
+            if [ -f "$SRC/VERSION-PROJET.txt" ]; then
+              cat "$SRC/VERSION-PROJET.txt"
+            else
+              echo "(pas de fichier de version : c'est un ancien zip)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Installer Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Installer Gradle 8.10.2
+        run: |
+          set -e
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.10.2-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$HOME/gradle-dist"
+          echo "$HOME/gradle-dist/gradle-8.10.2/bin" >> "$GITHUB_PATH"
+
+      - name: Accepter les licences Android
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Utiliser un miroir de Maven Central (évite l'erreur 429)
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/miroir.gradle" <<'EOF'
+          beforeSettings { settings ->
+            settings.pluginManagement.repositories {
+              maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+            }
+            settings.dependencyResolutionManagement.repositories {
+              maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+            }
+          }
+          EOF
+          cat "$HOME/.gradle/init.d/miroir.gradle"
+
+      - name: Compiler l'APK
+        run: |
+          set +e
+          cd "$SRC"
+
+          # Lance Gradle jusqu'à 3 fois si le problème vient du réseau (erreur 429, délai dépassé...).
+          run_gradle() {
+            NAME="$1"; shift
+            TRY=1
+            while [ "$TRY" -le 3 ]; do
+              LAST_LOG="$RUNNER_TEMP/build-$NAME-essai$TRY.log"
+              gradle assembleDebug --no-daemon --console=plain "$@" > "$LAST_LOG" 2>&1
+              C=$?
+              if [ "$C" -eq 0 ]; then
+                return 0
+              fi
+              if [ "$TRY" -lt 3 ] && grep -q -E "Too Many Requests|Could not GET|Could not HEAD|timed out|Connection reset|status code 5" "$LAST_LOG"; then
+                echo "::warning::Probleme reseau (essai $TRY sur 3). Nouvelle tentative dans 90 secondes."
+                sleep 90
+              else
+                return "$C"
+              fi
+              TRY=$((TRY + 1))
+            done
+            return "$C"
+          }
+
+          resume() {
+            echo "### $2"
+            echo '```'
+            grep -E '^e: ' "$1" | sed -E 's#file://[^ ]*/com/veo7/lecteur/##' | head -60
+            sed -n '/What went wrong/,/Try:/p' "$1" | head -25
+            echo '```'
+          }
+
+          LOG_B=""
+          MP3=oui
+          run_gradle avec
+          CODE=$?
+          LOG_A="$LAST_LOG"
+
+          if [ "$CODE" -ne 0 ]; then
+            echo "::warning::La premiere compilation a echoue. Nouvel essai sans l'encodeur MP3."
+            run_gradle sans -Pmp3=false
+            CODE=$?
+            LOG_B="$LAST_LOG"
+            MP3=non
+          fi
+          echo "MP3_STATUS=$MP3" >> "$GITHUB_ENV"
+
+          if [ "$CODE" -ne 0 ]; then
+            {
+              echo "## Erreurs de compilation"
+              echo
+              resume "$LOG_A" "Essai 1 (avec MP3)"
+              if [ -n "$LOG_B" ]; then
+                resume "$LOG_B" "Essai 2 (sans MP3)"
+                echo "### Fin du journal (essai 2)"
+                echo '```'
+                tail -n 40 "$LOG_B"
+                echo '```'
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::La compilation a echoue. Les erreurs sont dans le Resume de cette execution et dans les Artifacts."
+            exit 1
+          fi
+
+          cp "$SRC/app/build/outputs/apk/debug/app-debug.apk" "$GITHUB_WORKSPACE/Lecteur-VEO-7.apk"
+
+      - name: Garder les journaux de compilation
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: journaux-compilation
+          path: ${{ runner.temp }}/build*.log
+          if-no-files-found: ignore
+
+      - name: Garder l'APK dans les résultats du workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lecteur-VEO-7
+          path: Lecteur-VEO-7.apk
+
+      - name: Publier l'APK dans les Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          if [ "$MP3_STATUS" = "non" ]; then
+            EXTRA="Cette version a été compilée sans l'encodeur MP3 : la conversion MP3 est indisponible."
+          else
+            EXTRA="La conversion MP3 est incluse."
+          fi
+          gh release create "build-${{ github.run_number }}-${{ github.run_attempt }}" \
+            "Lecteur-VEO-7.apk" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "Lecteur VEO 7 - version ${{ github.run_number }}" \
+            --notes "Application Android Lecteur VEO 7 (version de test). Téléchargez le fichier Lecteur-VEO-7.apk ci-dessous, puis installez-le. $EXTRA"
